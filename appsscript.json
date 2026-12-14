@@ -1,6 +1,9 @@
 {
-  "timeZone": "America/New_York",
+  "timeZone": "America/Denver",
   "dependencies": {
+    "enabledAdvancedServices": [
+      { "userSymbol": "People", "version": "v1", "serviceId": "peopleapi" }
+    ]
   },
   "exceptionLogging": "STACKDRIVER",
   "runtimeVersion": "V8"
