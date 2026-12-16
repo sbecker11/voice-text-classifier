@@ -20,8 +20,9 @@
  */
 
 const CFG = {
-  // Voicemails come from voice-noreply@google.com; texts come from <digits>@txt.voice.google.com
-  query: 'from:(voice-noreply@google.com OR txt.voice.google.com) -label:"Voice/Processed" newer_than:7d',
+  // Voicemails come from voice-noreply@google.com; texts come from <digits>@txt.voice.google.com;
+  // texts to the mobile number come from mini1's Messages forwarder ("[Mac text] …", mac/).
+  query: '{from:voice-noreply@google.com from:txt.voice.google.com subject:"Mac text"} -label:"Voice/Processed" newer_than:7d',
   labels: {
     POLITICAL: 'Voice/Political',
     CHARITY: 'Voice/Charity',

@@ -29,6 +29,33 @@ Processed threads also get `Voice/Processed`, so nothing is labeled twice.
    - **Project Settings → Script Properties** → `ANTHROPIC_API_KEY` (optional)
    - Run `setup()` once and approve permissions. It creates the labels and a 5-minute trigger.
 
+## Texts to your mobile number (mac/)
+
+Google Voice only sees texts sent to the Google Voice number. Texts to the
+mobile number reach the iPhone and, through iCloud, Messages on mini1.
+`mac/forward_messages.py` reads new incoming messages from Messages
+(`~/Library/Messages/chat.db`, read-only) and emails each one to
+scbboston@gmail.com through Mail.app as `[Mac text] New text message from …`.
+The classifier's search includes that subject, so these texts get the same
+labels as Google Voice texts.
+
+```bash
+./mac/install.sh                              # LaunchAgent, every 2 minutes
+python3 mac/forward_messages.py --dry-run     # see what would be sent
+./mac/install.sh --remove                     # stop it
+```
+
+- The first run starts from the newest message and sends nothing old
+  (`--backfill N` sends the last N incoming messages once).
+- Each message is sent once; the last one handled is kept in
+  `~/.config/voice-text-classifier/messages-forwarder.json`.
+- Messages with no words (photos, stickers, reactions) and group-chat events
+  are skipped. Your own messages are never sent.
+- Needs Full Disk Access for the Python that runs it, and permission to
+  control Mail (asked on the first send). `install.sh` prints the exact path.
+- Log: `~/Library/Logs/voice-text-classifier/messages-forwarder.log`.
+- Tests: `python3 -m pytest tests`.
+
 ## Editing keywords
 
 Edit `CFG.political` / `CFG.charity`:
