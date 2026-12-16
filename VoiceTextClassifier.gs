@@ -46,12 +46,20 @@ const CFG = {
       'hegseth', 'rfk', 'patriot', 'election',
       // earlier defaults
       'winred', 'actblue', 'chip in', 'stop2end', 'stop to end', 'nrcc', 'dccc',
+      // opt-out sign-offs used by political spam: stop=end, STOP = END
+      'stop=end', 'stop = end',
     ],
     wholeWord: [
       'war', 'rep', 'dems', 'aoc', 'dei', 'dsa', 'elect', 'bush', 'miller',
       'rnc', 'dnc', 'pac',
     ],
   }),
+  // Political link domains: a domain is political when any of its dot/hyphen
+  // parts contains gop / maga / vter / truthwin, is exactly red or rep, or is a
+  // digits + "red" (26red). Seen in spam: win-gop.org, us-gop.co,
+  // red-us.co, rep-26.co, go.vter.io, truthwins.co, 26red.co, tsred.co.
+  politicalDomainPart: /gop|maga|vter|truthwin|^(?:red|rep)$|^\d{1,3}red$/i,
+  politicalDomains: ['r-vt.info', 'tsred.co'],
   charity: /\b(charit\w*|tunnel to towers|t2t|foundation|nonprofit|non-profit|501\(c\)|fundrais\w*|give today|gift will be matched|matching gift|veterans fund|st\.? jude|red cross)\b/i,
 };
 
@@ -99,10 +107,20 @@ function classifyVoiceMessages() {
 
 function classify_(phone, kind, body, contacts) {
   if (phone && contacts[phone]) return contacts[phone];
-  if (CFG.political.test(body)) return 'POLITICAL';
+  if (CFG.political.test(body) || hasPoliticalLink_(body)) return 'POLITICAL';
   if (CFG.charity.test(body)) return 'CHARITY';
   const ai = classifyWithClaude_(kind, body);
   return ai || 'UNCLASSIFIED';
+}
+
+/** True when the text links to a domain that looks like a political campaign's. */
+function hasPoliticalLink_(body) {
+  const domains = (body || '').match(/\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?=\/|\b)/gi) || [];
+  return domains.some(d => {
+    const host = d.toLowerCase();
+    if (CFG.politicalDomains.includes(host)) return true;
+    return host.split(/[.-]/).slice(0, -1).some(part => CFG.politicalDomainPart.test(part));
+  });
 }
 
 function classifyWithClaude_(kind, body) {
