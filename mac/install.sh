@@ -57,8 +57,9 @@ One-time permissions, if not already given:
   1. Full Disk Access (to read Messages):
      System Settings → Privacy & Security → Full Disk Access → + →
      Command+Shift+G → $PY_APP
-  2. Control Mail: macOS asks the first time a text is sent — click OK.
-     (Or later: System Settings → Privacy & Security → Automation.)
+  2. A Google app password for the sending account
+     (https://myaccount.google.com/apppasswords), saved as the only line of
+     ~/.config/voice-text-classifier/smtp-app-password, then: chmod 600 that file.
 
 Log: $LOG_DIR/messages-forwarder.log
 Run now: launchctl kickstart -k $DOMAIN/$LABEL

@@ -4,7 +4,7 @@
 Texts to Shawn's mobile number reach the iPhone, and through iCloud the
 Messages app on this Mac; Google Voice never sees them. This script reads new
 incoming messages from the Messages database (~/Library/Messages/chat.db) and
-emails each one to scbboston@gmail.com through Mail.app, with a subject the
+emails each one to scbboston@gmail.com over Gmail's SMTP server, with a subject the
 Apps Script classifier picks up ("[Mac text] New text message from …"), so
 they get the same Voice/Political, Voice/Personal, … labels as Google Voice
 texts.
@@ -14,9 +14,21 @@ last message it handled in a small state file, so each message is sent once.
 The first run starts from the newest message and sends nothing old, unless
 --backfill N asks for the last N messages.
 
+It used to send through Mail.app. Mail stopped answering after about 70
+scripted sends (each left a helper process behind) until it was quit and
+reopened, so the forwarder fell days behind (found 2026-12-23).
+
 Needs, once: Full Disk Access for the Python that runs it (to read chat.db),
-and permission to control Mail (macOS asks on the first send). See
-mac/install.sh.
+and a Google app password for the sending account, kept outside the repo in
+~/.config/voice-text-classifier/smtp-app-password (readable by you only) or in
+the login Keychain. See mac/install.sh.
+
+Gmail lets a personal account send about 500 messages a day, and that
+allowance is shared with everything else the account sends: Shawn's own mail
+and the copies the classifier forwards on. On 2026-12-23 a backlog used it up
+after 214 sends. So the forwarder stops at DAILY_CAP in any 24 hours and
+carries on later, and when Gmail says the limit is reached it waits
+LIMIT_PAUSE_HOURS before trying again.
 
 Usage:
     python3 mac/forward_messages.py            # send what's new
@@ -29,11 +41,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import smtplib
 import sqlite3
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from pathlib import Path
 
 CHAT_DB = Path.home() / "Library" / "Messages" / "chat.db"
@@ -43,28 +58,27 @@ SENDER = "scbboston@gmail.com"
 SUBJECT_TAG = "[Mac text]"
 APPLE_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
 BATCH_LIMIT = 200
+PASSWORD_FILE = Path.home() / ".config" / "voice-text-classifier" / "smtp-app-password"
+KEYCHAIN_SERVICE = "voice-text-classifier-smtp"
+SMTP_HOST = "smtp.gmail.com"
+SMTP_PORT = 465
+DAILY_CAP = 150
+# After Gmail answers "Daily user sending limit exceeded" (5.4.5), wait this
+# long before trying again, so the account's allowance can recover.
+LIMIT_PAUSE_HOURS = 3
+
+PASSWORD_HELP = (
+    "No app password for {sender}. Create one at https://myaccount.google.com/apppasswords, then either\n"
+    "  save it as the only line of {file} and run: chmod 600 {file}\n"
+    "or store it in the Keychain:\n"
+    "  security add-generic-password -U -s {service} -a {sender} -w"
+)
 
 FULL_DISK_ACCESS_HELP = (
     "Can't read {db}: this Python needs Full Disk Access.\n"
     "System Settings → Privacy & Security → Full Disk Access → + → "
     "Command+Shift+G → {app}"
 )
-
-_SEND_SCRIPT = """
-on run argv
-    set theSubject to item 1 of argv
-    set theBody to item 2 of argv
-    set theTo to item 3 of argv
-    set theSender to item 4 of argv
-    tell application "Mail"
-        set m to make new outgoing message with properties {subject:theSubject, content:theBody, visible:false}
-        if theSender is not "" then set sender of m to theSender
-        tell m to make new to recipient at end of to recipients with properties {address:theTo}
-        send m
-    end tell
-end run
-"""
-
 
 @dataclass
 class Text:
@@ -167,16 +181,108 @@ def build_email(text: Text, to: str = TO) -> tuple[str, str]:
     return subject, body
 
 
-def send_via_mail(subject: str, body: str, *, to: str = TO, sender: str = SENDER, run=subprocess.run) -> None:
-    """Send through Mail.app, so no password lives in this script."""
+def read_password(sender: str = SENDER, *, file: Path = PASSWORD_FILE, run=subprocess.run) -> str:
+    """The app password: from the file if there is one, else the login Keychain.
+    "" when neither has it. A file other users can read is refused."""
+    try:
+        mode = file.stat().st_mode
+    except OSError:
+        pass
+    else:
+        if mode & (stat.S_IRWXG | stat.S_IRWXO):
+            raise PermissionError(f"{file} is readable by other users; run: chmod 600 {file}")
+        return "".join(file.read_text(encoding="utf-8").split())
     result = run(
-        ["osascript", "-e", _SEND_SCRIPT, subject, body, to, sender],
+        ["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", sender, "-w"],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=30,
     )
-    if result.returncode != 0:
-        raise RuntimeError(f"Mail.app send failed: {(result.stderr or result.stdout).strip()}")
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+class SmtpSender:
+    """Sends each text as an email over one SMTP connection, opened on the
+    first send and closed with close()."""
+
+    def __init__(self, password: str, *, host: str = SMTP_HOST, port: int = SMTP_PORT, connect=smtplib.SMTP_SSL):
+        self._password = password
+        self._host, self._port, self._connect = host, port, connect
+        self._smtp = None
+
+    def __call__(self, subject: str, body: str, *, to: str = TO, sender: str = SENDER) -> None:
+        if self._smtp is None:
+            smtp = self._connect(self._host, self._port, timeout=30)
+            smtp.login(sender, self._password)
+            self._smtp = smtp
+        msg = EmailMessage()
+        msg["From"], msg["To"], msg["Subject"] = sender, to, subject
+        msg.set_content(body)
+        self._smtp.send_message(msg)
+
+    def close(self) -> None:
+        if self._smtp is not None:
+            try:
+                self._smtp.quit()
+            except smtplib.SMTPException:
+                pass
+            self._smtp = None
+
+
+# Copy of the political rules in VoiceTextClassifier.gs (CFG.political,
+# hasPoliticalLink_), which owns them. Used only to drop political texts from a
+# backlog (state "skip_political_through"); new texts are forwarded whatever
+# they say, and the classifier labels them.
+_POLITICAL_PARTIAL = (
+    "maga", "white house", "republican", "senate", "trump", "secretary", "democrat",
+    "vance", "rubio", "kennedy", "donate", "donation", "gop", "sharia", "nrsc", "scotus",
+    "pride", "impeach", "doge", "obama", "treason", "clinton", "reagan", "sayed",
+    "mamdani", "tulsi", "communis", "hannity", "woke", "liberal", "socialis", "schumer",
+    "hegseth", "rfk", "patriot", "election",
+    "winred", "actblue", "chip in", "stop2end", "stop to end", "nrcc", "dccc",
+    "stop=end", "stop = end",
+)  # fmt: skip
+_POLITICAL_WHOLE = ("war", "rep", "dems", "aoc", "dei", "dsa", "elect", "bush", "miller", "rnc", "dnc", "pac")
+
+
+def _alternatives(terms: tuple[str, ...]) -> str:
+    return "|".join(re.sub(r"\\\s+|\s+", r"\\s+", re.escape(t)) for t in terms)
+
+
+_POLITICAL_RE = re.compile(
+    f"(?:{_alternatives(_POLITICAL_PARTIAL)})|\\b(?:{_alternatives(_POLITICAL_WHOLE)})s?\\b", re.I
+)
+_DOMAIN_RE = re.compile(r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?=/|\b)", re.I)
+_POLITICAL_DOMAIN_PART = re.compile(r"gop|maga|vter|truthwin|^(?:red|rep)$|^\d{1,3}red$", re.I)
+_POLITICAL_DOMAINS = {"r-vt.info", "tsred.co"}
+
+
+def is_political(body: str) -> bool:
+    """True when the classifier's keyword or link rules would label this text political."""
+    if _POLITICAL_RE.search(body or ""):
+        return True
+    for domain in _DOMAIN_RE.findall(body or ""):
+        host = domain.lower()
+        if host in _POLITICAL_DOMAINS:
+            return True
+        if any(_POLITICAL_DOMAIN_PART.search(part) for part in re.split(r"[.-]", host)[:-1]):
+            return True
+    return False
+
+
+def sent_last_day(state: dict, now: datetime) -> int:
+    """How many texts were emailed in the 24 hours before `now`. Counts are
+    kept per hour in state["sent_by_hour"]; older hours are dropped here."""
+    cutoff = (now - timedelta(hours=24)).strftime("%Y-%m-%dT%H")
+    kept = {hour: n for hour, n in (state.get("sent_by_hour") or {}).items() if hour > cutoff}
+    state["sent_by_hour"] = kept
+    return sum(kept.values())
+
+
+def count_sent(state: dict, now: datetime) -> None:
+    hours = state.setdefault("sent_by_hour", {})
+    hour = now.strftime("%Y-%m-%dT%H")
+    hours[hour] = hours.get(hour, 0) + 1
 
 
 def load_state(path: Path) -> dict:
@@ -206,15 +312,16 @@ def python_app_path() -> str:
     return str(app if app.exists() else Path(sys.executable).resolve())
 
 
-def run(argv: list[str] | None = None, *, send=send_via_mail) -> int:
+def run(argv: list[str] | None = None, *, send=None, now=lambda: datetime.now(timezone.utc)) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--chat-db", type=Path, default=CHAT_DB)
     ap.add_argument("--state", type=Path, default=STATE_FILE)
     ap.add_argument("--to", default=TO)
-    ap.add_argument("--sender", default=SENDER, help="Mail account to send from ('' for Mail's default)")
+    ap.add_argument("--sender", default=SENDER, help="Gmail account to send from")
     ap.add_argument("--dry-run", action="store_true", help="Print what would be sent; send nothing, save nothing")
     ap.add_argument("--backfill", type=int, default=0, help="On the first run, also send the last N incoming messages")
     ap.add_argument("--limit", type=int, default=BATCH_LIMIT)
+    ap.add_argument("--daily-cap", type=int, default=DAILY_CAP, help="Most emails to send in any 24 hours")
     args = ap.parse_args(argv)
 
     try:
@@ -246,27 +353,67 @@ def run(argv: list[str] | None = None, *, send=send_via_mail) -> int:
 
         texts = fetch_new(conn, int(state["last_rowid"]), args.limit)
 
-    sent = skipped = 0
-    for text in texts:
-        if not text.body:
-            skipped += 1  # an attachment, sticker or reaction with no words
-        else:
-            subject, body = build_email(text, args.to)
-            if args.dry_run:
-                print(f"--- would send: {subject}\n{body}\n")
+    smtp = None
+    if send is None and not args.dry_run and any(t.body for t in texts):
+        try:
+            password = read_password(args.sender)
+        except PermissionError as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        if not password:
+            print(
+                PASSWORD_HELP.format(sender=args.sender, file=PASSWORD_FILE, service=KEYCHAIN_SERVICE),
+                file=sys.stderr,
+            )
+            return 2
+        send = smtp = SmtpSender(password)
+
+    paused_until = state.get("paused_until") or ""
+    if paused_until > now().isoformat() and not args.dry_run:
+        print(f"Waiting until {paused_until}: Gmail's daily sending limit was reached.")
+        return 0
+
+    room = args.daily_cap - sent_last_day(state, now())
+    skip_political_through = int(state.get("skip_political_through") or 0)
+    sent = skipped = political = 0
+    held = False
+    try:
+        for text in texts:
+            if not text.body:
+                skipped += 1  # an attachment, sticker or reaction with no words
+            elif text.rowid <= skip_political_through and is_political(text.body):
+                political += 1  # backlog clean-up: not forwarded
             else:
-                try:
-                    send(subject, body, to=args.to, sender=args.sender)
-                except Exception as exc:  # leave it for the next run
-                    print(f"Stopped at message {text.rowid}: {exc}", file=sys.stderr)
-                    return 1
-            sent += 1
-        if not args.dry_run:
-            state["last_rowid"] = text.rowid
-            save_state(args.state, state)
+                subject, body = build_email(text, args.to)
+                if args.dry_run:
+                    print(f"--- would send: {subject}\n{body}\n")
+                elif sent >= room:
+                    held = True
+                    break
+                else:
+                    try:
+                        send(subject, body, to=args.to, sender=args.sender)
+                    except Exception as exc:  # leave it for the next run
+                        print(f"Stopped at message {text.rowid}: {exc}", file=sys.stderr)
+                        if "5.4.5" in str(exc):
+                            state["paused_until"] = (now() + timedelta(hours=LIMIT_PAUSE_HOURS)).isoformat()
+                            save_state(args.state, state)
+                        return 1
+                    count_sent(state, now())
+                sent += 1
+            if not args.dry_run:
+                state["last_rowid"] = text.rowid
+                save_state(args.state, state)
+    finally:
+        if smtp is not None:
+            smtp.close()
 
     verb = "would send" if args.dry_run else "sent"
     print(f"{verb} {sent} text(s), skipped {skipped} with no words, up to message {state['last_rowid']}.")
+    if political:
+        print(f"Left out {political} political text(s) from the backlog (up to message {skip_political_through}).")
+    if held:
+        print(f"Holding the rest: {args.daily_cap} emails sent in the last 24 hours.")
     return 0
 
 

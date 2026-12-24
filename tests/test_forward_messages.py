@@ -198,25 +198,142 @@ def test_unreadable_database_explains_full_disk_access(tmp_path, capsys):
     assert "needs Full Disk Access" in err and "Privacy & Security" in err
 
 
-def test_send_via_mail_passes_values_as_arguments_not_script_text():
+class FakeSmtp:
+    """Stands in for smtplib.SMTP_SSL: records the login and each message."""
+
+    made: list["FakeSmtp"] = []
+
+    def __init__(self, host, port, timeout=None):
+        self.where, self.logins, self.messages, self.closed = (host, port), [], [], False
+        FakeSmtp.made.append(self)
+
+    def login(self, user, password):
+        self.logins.append((user, password))
+
+    def send_message(self, msg):
+        self.messages.append(msg)
+
+    def quit(self):
+        self.closed = True
+        raise fm.smtplib.SMTPServerDisconnected("already gone")
+
+
+@pytest.fixture
+def smtp():
+    FakeSmtp.made = []
+    return FakeSmtp
+
+
+def test_smtp_sender_logs_in_once_and_sends_each_text_on_one_connection(smtp):
+    send = fm.SmtpSender("app-pass", connect=smtp)
+    send("[Mac text] New text message from 88022", "Body one", to="a@b.c", sender="me@b.c")
+    send("Second", "Body two", to="a@b.c", sender="me@b.c")
+    send.close()
+    send.close()  # closing twice is harmless
+
+    (conn,) = smtp.made
+    assert conn.where == ("smtp.gmail.com", 465)
+    assert conn.logins == [("me@b.c", "app-pass")]
+    first = conn.messages[0]
+    assert (first["From"], first["To"], first["Subject"]) == ("me@b.c", "a@b.c", "[Mac text] New text message from 88022")
+    assert first.get_content().strip() == "Body one"
+    assert len(conn.messages) == 2 and conn.closed
+
+
+def test_run_sends_over_smtp_with_the_stored_password(db, tmp_path, monkeypatch, smtp):
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"last_rowid": 1}))
+    monkeypatch.setattr(fm, "read_password", lambda sender: "app-pass")
+    monkeypatch.setattr(fm.smtplib, "SMTP_SSL", smtp)
+    monkeypatch.setattr(fm.SmtpSender.__init__, "__kwdefaults__", {**fm.SmtpSender.__init__.__kwdefaults__, "connect": smtp})
+
+    assert fm.run(["--chat-db", str(db), "--state", str(state)]) == 0
+
+    (conn,) = smtp.made
+    assert len(conn.messages) == 3 and conn.closed
+    assert sum(json.loads(state.read_text())["sent_by_hour"].values()) == 3
+
+
+def test_run_without_a_password_says_how_to_add_one_and_keeps_its_place(db, tmp_path, monkeypatch, capsys):
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"last_rowid": 1}))
+    monkeypatch.setattr(fm, "read_password", lambda sender: "")
+
+    assert fm.run(["--chat-db", str(db), "--state", str(state)]) == 2
+
+    assert "apppasswords" in capsys.readouterr().err
+    assert json.loads(state.read_text())["last_rowid"] == 1
+
+
+def test_run_refuses_a_password_file_others_can_read(db, tmp_path, monkeypatch, capsys):
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"last_rowid": 1}))
+
+    def refuse(sender):
+        raise PermissionError("smtp-app-password is readable by other users")
+
+    monkeypatch.setattr(fm, "read_password", refuse)
+
+    assert fm.run(["--chat-db", str(db), "--state", str(state)]) == 2
+    assert "readable by other users" in capsys.readouterr().err
+
+
+def test_nothing_new_needs_no_password(db, tmp_path, monkeypatch):
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"last_rowid": 7}))
+    monkeypatch.setattr(fm, "read_password", lambda sender: pytest.fail("not needed"))
+
+    assert fm.run(["--chat-db", str(db), "--state", str(state)]) == 0
+
+
+def test_read_password_prefers_the_file_and_drops_spaces(tmp_path):
+    file = tmp_path / "smtp-app-password"
+    file.write_text("abcd efgh ijkl mnop\n")
+    file.chmod(0o600)
+
+    assert fm.read_password("me@b.c", file=file, run=lambda *a, **k: pytest.fail("no Keychain call")) == "abcdefghijklmnop"
+
+
+def test_read_password_refuses_a_file_other_users_can_read(tmp_path):
+    file = tmp_path / "smtp-app-password"
+    file.write_text("secret")
+    file.chmod(0o644)
+
+    with pytest.raises(PermissionError, match="chmod 600"):
+        fm.read_password("me@b.c", file=file)
+
+
+@pytest.mark.parametrize(("code", "out", "expected"), [(0, "from-keychain\n", "from-keychain"), (44, "", "")])
+def test_read_password_falls_back_to_the_keychain(tmp_path, code, out, expected):
     calls = []
 
     def fake_run(cmd, **kw):
         calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, code, out, "")
 
-    fm.send_via_mail('Quote " and \\ backslash', "Body", to="a@b.c", sender="", run=fake_run)
-    cmd = calls[0]
-    assert cmd[:2] == ["osascript", "-e"]
-    assert cmd[3:] == ['Quote " and \\ backslash', "Body", "a@b.c", ""]
+    assert fm.read_password("me@b.c", file=tmp_path / "missing", run=fake_run) == expected
+    assert calls[0][:2] == ["/usr/bin/security", "find-generic-password"]
+    assert calls[0][-3:] == ["-a", "me@b.c", "-w"]
 
 
-def test_send_via_mail_raises_on_failure():
-    def failing(cmd, **kw):
-        return subprocess.CompletedProcess(cmd, 1, "", "Not authorized to send Apple events to Mail.")
+def test_daily_cap_holds_the_rest_for_later(db, tmp_path, capsys):
+    sent, send = _sender()
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"last_rowid": 1}))
+    noon = datetime(2026, 12, 23, 12, tzinfo=timezone.utc)
 
-    with pytest.raises(RuntimeError, match="Not authorized"):
-        fm.send_via_mail("s", "b", run=failing)
+    assert fm.run(["--chat-db", str(db), "--state", str(state), "--daily-cap", "2"], send=send, now=lambda: noon) == 0
+    assert len(sent) == 2
+    assert json.loads(state.read_text())["last_rowid"] == 5  # 4 sent, 5 has no words, 6 waits
+    assert "Holding the rest: 2 emails sent in the last 24 hours." in capsys.readouterr().out
+
+    # Later the same day nothing more goes; a day on, the held text does.
+    assert fm.run(["--chat-db", str(db), "--state", str(state), "--daily-cap", "2"], send=send, now=lambda: noon) == 0
+    assert len(sent) == 2
+    later = datetime(2026, 12, 24, 13, tzinfo=timezone.utc)
+    assert fm.run(["--chat-db", str(db), "--state", str(state), "--daily-cap", "2"], send=send, now=lambda: later) == 0
+    assert len(sent) == 3
+    assert json.loads(state.read_text())["sent_by_hour"] == {"2026-12-24T13": 1}
 
 
 def test_state_file_round_trip_and_bad_json(tmp_path):
@@ -230,3 +347,64 @@ def test_state_file_round_trip_and_bad_json(tmp_path):
 
 def test_python_app_path_is_a_string():
     assert isinstance(fm.python_app_path(), str) and fm.python_app_path()
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("CHIP IN $5 before midnight", True),
+        ("Friend, they almost wiped your name.\n\nstop=end", True),
+        ("Reserve yours with House HQ >> rep-26.co/35prh", True),
+        ("See go.vter.io/abc today", True),
+        ("The war is over", True),
+        ("Our software report on the electrical work is ready", False),
+        ("Hi, recruiter from Acme about a remote role: acme.com/jobs", False),
+        ("", False),
+    ],
+)
+def test_is_political_follows_the_classifier_rules(body, expected):
+    assert fm.is_political(body) is expected
+
+
+def test_political_texts_are_left_out_of_a_backlog_but_not_of_new_texts(db, tmp_path, capsys):
+    sent, send = _sender()
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"last_rowid": 1, "skip_political_through": 4}))
+
+    assert fm.run(["--chat-db", str(db), "--state", str(state)], send=send) == 0
+
+    assert [s for s, _, _ in sent] == [
+        "[Mac text] New text message from (857) 555-0100",
+        "[Mac text] New group text message from robin@example.com",
+    ]
+    assert "Left out 1 political text(s) from the backlog (up to message 4)." in capsys.readouterr().out
+
+    # The same political text beyond the mark is forwarded as usual.
+    sent.clear()
+    state.write_text(json.dumps({"last_rowid": 1, "skip_political_through": 1}))
+    assert fm.run(["--chat-db", str(db), "--state", str(state)], send=send) == 0
+    assert len(sent) == 3
+
+
+def test_gmail_sending_limit_pauses_the_forwarder_for_a_few_hours(db, tmp_path, capsys):
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"last_rowid": 1}))
+    noon = datetime(2026, 12, 23, 12, tzinfo=timezone.utc)
+    calls = []
+
+    def over_limit(subject, body, **kw):
+        calls.append(subject)
+        raise RuntimeError("(550, b'5.4.5 Daily user sending limit exceeded.')")
+
+    assert fm.run(["--chat-db", str(db), "--state", str(state)], send=over_limit, now=lambda: noon) == 1
+    saved = json.loads(state.read_text())
+    assert saved["last_rowid"] == 1 and saved["paused_until"].startswith("2026-12-23T15:00")
+
+    assert fm.run(["--chat-db", str(db), "--state", str(state)], send=over_limit, now=lambda: noon) == 0
+    assert len(calls) == 1  # no second attempt while paused
+    assert "Waiting until 2026-12-23T15:00" in capsys.readouterr().out
+
+    sent, send = _sender()
+    later = datetime(2026, 12, 23, 16, tzinfo=timezone.utc)
+    assert fm.run(["--chat-db", str(db), "--state", str(state)], send=send, now=lambda: later) == 0
+    assert len(sent) == 3

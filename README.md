@@ -35,7 +35,7 @@ Google Voice only sees texts sent to the Google Voice number. Texts to the
 mobile number reach the iPhone and, through iCloud, Messages on mini1.
 `mac/forward_messages.py` reads new incoming messages from Messages
 (`~/Library/Messages/chat.db`, read-only) and emails each one to
-scbboston@gmail.com through Mail.app as `[Mac text] New text message from …`.
+scbboston@gmail.com over Gmail's SMTP server as `[Mac text] New text message from …`.
 The classifier's search includes that subject, so these texts get the same
 labels as Google Voice texts.
 
@@ -51,8 +51,22 @@ python3 mac/forward_messages.py --dry-run     # see what would be sent
   `~/.config/voice-text-classifier/messages-forwarder.json`.
 - Messages with no words (photos, stickers, reactions) and group-chat events
   are skipped. Your own messages are never sent.
-- Needs Full Disk Access for the Python that runs it, and permission to
-  control Mail (asked on the first send). `install.sh` prints the exact path.
+- Needs Full Disk Access for the Python that runs it (`install.sh` prints the
+  exact path), and a Google app password for scbboston@gmail.com
+  (https://myaccount.google.com/apppasswords) saved as the only line of
+  `~/.config/voice-text-classifier/smtp-app-password` with `chmod 600`, or in
+  the login Keychain (`security add-generic-password -U -s
+  voice-text-classifier-smtp -a scbboston@gmail.com -w`). The password is
+  never stored in this repo.
+- Sends at most 150 emails in any 24 hours (`--daily-cap`). Gmail allows
+  about 500 a day for the whole account, shared with your own mail and the
+  classifier's forwards; the rest wait and go out later. If Gmail reports the
+  daily limit reached, the forwarder waits 3 hours before trying again.
+- To drop political texts from a backlog, set `"skip_political_through": <message id>`
+  in the state file: texts up to that id that match the classifier's political
+  rules are not forwarded. Later texts are forwarded as usual.
+- It does not use Mail.app. It did until 2026-12-23: Mail stopped answering
+  after about 70 scripted sends until it was reopened, and texts piled up.
 - Log: `~/Library/Logs/voice-text-classifier/messages-forwarder.log`.
 - Tests: `python3 -m pytest tests`.
 
